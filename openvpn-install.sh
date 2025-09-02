@@ -1341,6 +1341,212 @@ function removeOpenVPN() {
 	fi
 }
 
+function generateRandomCredentials() {
+	# Generate random username (8 characters)
+	local username
+	username=$(tr -dc 'a-zA-Z0-9' < /dev/urandom | head -c 8)
+	# Generate random password (16 characters)
+	local password
+	password=$(tr -dc 'a-zA-Z0-9@#$%^&*()_+-=' < /dev/urandom | head -c 16)
+	echo "$username"
+	echo "$password"
+}
+
+function installAdminPanel() {
+	echo ""
+	echo "Installing OpenVPN Admin Panel..."
+	echo ""
+	
+	# Check if Python3 is installed
+	if ! command -v python3 &> /dev/null; then
+		echo "Python3 is required for the admin panel. Installing..."
+		if [[ $OS =~ (debian|ubuntu) ]]; then
+			apt-get update && apt-get install -y python3
+		elif [[ $OS =~ (centos|amzn|oracle) ]]; then
+			yum install -y python3
+		elif [[ $OS == "fedora" ]]; then
+			dnf install -y python3
+		elif [[ $OS == "arch" ]]; then
+			pacman -S --noconfirm python
+		fi
+	fi
+	
+	# Create admin panel directory
+	mkdir -p /etc/openvpn/admin-panel/cgi-bin
+	
+	# Get the directory where this script is located
+	SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+	
+	# Copy admin panel files
+	if [[ -d "$SCRIPT_DIR/admin-panel" ]]; then
+		cp -r "$SCRIPT_DIR/admin-panel"/* /etc/openvpn/admin-panel/
+	else
+		echo "Error: Admin panel files not found in $SCRIPT_DIR/admin-panel"
+		return 1
+	fi
+	
+	# Make CGI scripts executable
+	chmod +x /etc/openvpn/admin-panel/cgi-bin/*.py
+	chmod +x /etc/openvpn/admin-panel/server.py
+	
+	# Generate random credentials
+	local credentials
+	mapfile -t credentials < <(generateRandomCredentials)
+	ADMIN_USERNAME="${credentials[0]}"
+	ADMIN_PASSWORD="${credentials[1]}"
+	
+	# Save credentials to config file
+	echo "$ADMIN_USERNAME" > /etc/openvpn/admin-panel.conf
+	echo "$ADMIN_PASSWORD" >> /etc/openvpn/admin-panel.conf
+	chmod 600 /etc/openvpn/admin-panel.conf
+	
+	# Create systemd service for admin panel
+	cat > /etc/systemd/system/openvpn-admin.service << EOF
+[Unit]
+Description=OpenVPN Admin Panel
+After=network.target openvpn@server.service
+Wants=openvpn@server.service
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/etc/openvpn/admin-panel
+ExecStart=/usr/bin/python3 /etc/openvpn/admin-panel/server.py 8080
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+	
+	# Start and enable the service
+	systemctl daemon-reload
+	systemctl enable openvpn-admin.service
+	systemctl start openvpn-admin.service
+	
+	echo ""
+	echo "✅ OpenVPN Admin Panel installed successfully!"
+	echo ""
+	echo "📋 Admin Panel Details:"
+	echo "   URL: http://$(curl -s ifconfig.me):8080"
+	echo "   Username: $ADMIN_USERNAME"
+	echo "   Password: $ADMIN_PASSWORD"
+	echo ""
+	echo "⚠️  IMPORTANT: Save these credentials safely!"
+	echo "   They are also stored in: /etc/openvpn/admin-panel.conf"
+	echo ""
+	echo "🔒 Security Notes:"
+	echo "   - The admin panel runs on port 8080"
+	echo "   - Consider setting up a firewall to restrict access"
+	echo "   - Access the panel only from trusted networks"
+	echo ""
+	
+	# Ask if user wants to open firewall port
+	if command -v ufw &> /dev/null || command -v firewall-cmd &> /dev/null; then
+		echo "Do you want to open port 8080 in the firewall for admin panel access?"
+		echo "   1) Yes, open port 8080"
+		echo "   2) No, I'll configure firewall manually"
+		until [[ $FIREWALL_CHOICE =~ ^[1-2]$ ]]; do
+			read -rp "Select an option [1-2]: " FIREWALL_CHOICE
+		done
+		
+		if [[ $FIREWALL_CHOICE == "1" ]]; then
+			if command -v ufw &> /dev/null; then
+				ufw allow 8080/tcp
+				echo "Port 8080 opened with ufw"
+			elif command -v firewall-cmd &> /dev/null; then
+				firewall-cmd --permanent --add-port=8080/tcp
+				firewall-cmd --reload
+				echo "Port 8080 opened with firewalld"
+			fi
+		fi
+	fi
+}
+
+function manageAdminPanel() {
+	echo ""
+	echo "Admin Panel Management"
+	echo ""
+	
+	if systemctl is-active --quiet openvpn-admin.service; then
+		echo "Admin Panel Status: ✅ Running"
+		echo ""
+		echo "What do you want to do?"
+		echo "   1) View admin credentials"
+		echo "   2) Restart admin panel"
+		echo "   3) Stop admin panel"
+		echo "   4) Uninstall admin panel"
+		echo "   5) Back to main menu"
+		until [[ $ADMIN_OPTION =~ ^[1-5]$ ]]; do
+			read -rp "Select an option [1-5]: " ADMIN_OPTION
+		done
+		
+		case $ADMIN_OPTION in
+		1)
+			if [[ -f /etc/openvpn/admin-panel.conf ]]; then
+				echo ""
+				echo "📋 Admin Panel Credentials:"
+				echo "   Username: $(sed -n '1p' /etc/openvpn/admin-panel.conf)"
+				echo "   Password: $(sed -n '2p' /etc/openvpn/admin-panel.conf)"
+				echo "   URL: http://$(curl -s ifconfig.me):8080"
+				echo ""
+			else
+				echo "Error: Admin panel configuration not found."
+			fi
+			;;
+		2)
+			systemctl restart openvpn-admin.service
+			echo "Admin panel restarted."
+			;;
+		3)
+			systemctl stop openvpn-admin.service
+			systemctl disable openvpn-admin.service
+			echo "Admin panel stopped and disabled."
+			;;
+		4)
+			systemctl stop openvpn-admin.service
+			systemctl disable openvpn-admin.service
+			rm -f /etc/systemd/system/openvpn-admin.service
+			rm -rf /etc/openvpn/admin-panel
+			rm -f /etc/openvpn/admin-panel.conf
+			systemctl daemon-reload
+			echo "Admin panel uninstalled."
+			;;
+		5)
+			return
+			;;
+		esac
+	else
+		echo "Admin Panel Status: ❌ Not running"
+		echo ""
+		echo "What do you want to do?"
+		echo "   1) Install admin panel"
+		echo "   2) Start admin panel (if installed)"
+		echo "   3) Back to main menu"
+		until [[ $ADMIN_OPTION =~ ^[1-3]$ ]]; do
+			read -rp "Select an option [1-3]: " ADMIN_OPTION
+		done
+		
+		case $ADMIN_OPTION in
+		1)
+			installAdminPanel
+			;;
+		2)
+			if [[ -f /etc/systemd/system/openvpn-admin.service ]]; then
+				systemctl enable openvpn-admin.service
+				systemctl start openvpn-admin.service
+				echo "Admin panel started."
+			else
+				echo "Admin panel is not installed. Please install it first."
+			fi
+			;;
+		3)
+			return
+			;;
+		esac
+	fi
+}
+
 function manageMenu() {
 	echo "Welcome to OpenVPN-install!"
 	echo "The git repository is available at: https://github.com/angristan/openvpn-install"
@@ -1350,10 +1556,11 @@ function manageMenu() {
 	echo "What do you want to do?"
 	echo "   1) Add a new user"
 	echo "   2) Revoke existing user"
-	echo "   3) Remove OpenVPN"
-	echo "   4) Exit"
-	until [[ $MENU_OPTION =~ ^[1-4]$ ]]; do
-		read -rp "Select an option [1-4]: " MENU_OPTION
+	echo "   3) Manage admin panel"
+	echo "   4) Remove OpenVPN"
+	echo "   5) Exit"
+	until [[ $MENU_OPTION =~ ^[1-5]$ ]]; do
+		read -rp "Select an option [1-5]: " MENU_OPTION
 	done
 
 	case $MENU_OPTION in
@@ -1364,9 +1571,12 @@ function manageMenu() {
 		revokeClient
 		;;
 	3)
-		removeOpenVPN
+		manageAdminPanel
 		;;
 	4)
+		removeOpenVPN
+		;;
+	5)
 		exit 0
 		;;
 	esac
